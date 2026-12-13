@@ -4,6 +4,8 @@
 package exporter
 
 import (
+	"os/exec"
+	"solo/internal/collection"
 	"strings"
 	"testing"
 )
@@ -164,6 +166,236 @@ func TestGenerateCurl_Deterministic(t *testing.T) {
 		if got := GenerateCurl(req); got != first {
 			t.Fatalf("non-deterministic output on iteration %d\nfirst:\n%s\ngot:\n%s", i, first, got)
 		}
+	}
+}
+
+func TestGenerateCurl_Authentication(t *testing.T) {
+	oauth := &collection.AuthConfiguration{
+		Enabled:   true, // Legacy requests have no explicit mode.
+		TokenURL:  "https://auth.example.com/token",
+		TokenPath: "result.token",
+		Template: map[string]string{
+			"grant_type":    "client_credentials",
+			"scope":         "read write+logs",
+			"client_secret": "literal-secret",
+			"vendor-key":    "{{session_secret}}",
+		},
+	}
+
+	tests := []struct {
+		name         string
+		auth         *collection.AuthConfiguration
+		header       string
+		want         []string
+		wantAbsent   []string
+		commandCount int
+	}{
+		{
+			name: "native bearer",
+			auth: &collection.AuthConfiguration{
+				Mode:        collection.AuthModeBearer,
+				BearerToken: "live-token",
+			},
+			want:         []string{"Authorization: Bearer <ACCESS_TOKEN>"},
+			wantAbsent:   []string{"live-token"},
+			commandCount: 1,
+		},
+		{
+			name:         "explicit basic skips native oauth",
+			auth:         oauth,
+			header:       "basic dXNlcjpwYXNz",
+			want:         []string{"authorization: Basic <BASE64_CREDENTIALS>"},
+			wantAbsent:   []string{"dXNlcjpwYXNz", oauth.TokenURL},
+			commandCount: 1,
+		},
+		{
+			name:         "explicit bearer skips native oauth",
+			auth:         oauth,
+			header:       "Bearer live-token",
+			want:         []string{"authorization: Bearer <ACCESS_TOKEN>"},
+			wantAbsent:   []string{"live-token", oauth.TokenURL},
+			commandCount: 1,
+		},
+		{
+			name:         "other explicit authorization skips native oauth",
+			auth:         oauth,
+			header:       "Custom credential",
+			want:         []string{"authorization: Custom credential"},
+			wantAbsent:   []string{oauth.TokenURL},
+			commandCount: 1,
+		},
+		{
+			name:   "blank explicit authorization allows oauth",
+			auth:   oauth,
+			header: " ",
+			want: []string{
+				"-X POST",
+				oauth.TokenURL,
+				"Content-Type: application/x-www-form-urlencoded",
+				"--data-urlencode 'grant_type=client_credentials'",
+				"--data-urlencode 'scope=read write+logs'",
+				"--data-urlencode 'client_secret=<CLIENT_SECRET>'",
+				"--data-urlencode 'vendor-key=<VENDOR_KEY>'",
+				`value at "result.token"`,
+				"Authorization: Bearer <ACCESS_TOKEN>",
+			},
+			wantAbsent:   []string{"authorization: ", "literal-secret", "{{session_secret}}"},
+			commandCount: 2,
+		},
+		{
+			name:         "oauth with default token path",
+			auth:         &collection.AuthConfiguration{Mode: collection.AuthModeOAuth2},
+			want:         []string{"<TOKEN_URL>", `value at "access_token"`},
+			commandCount: 2,
+		},
+	}
+
+	const apiURL = "https://api.example.com/resource"
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			headers := map[string]string{"authorization": tt.header}
+			got := GenerateCurl(CurlExportRequest{
+				Method:  "GET",
+				URL:     apiURL,
+				Headers: headers,
+				Auth:    tt.auth,
+			})
+			if count := strings.Count(got, "curl \\\n"); count != tt.commandCount {
+				t.Errorf("got %d commands, want %d\n%s", count, tt.commandCount, got)
+			}
+			for _, fragment := range tt.want {
+				if !strings.Contains(got, fragment) {
+					t.Errorf("expected %q in output\n%s", fragment, got)
+				}
+			}
+			for _, fragment := range tt.wantAbsent {
+				if strings.Contains(got, fragment) {
+					t.Errorf("unexpected %q in output\n%s", fragment, got)
+				}
+			}
+			if tt.auth == oauth && tt.commandCount == 2 &&
+				strings.Index(got, oauth.TokenURL) >= strings.Index(got, apiURL) {
+				t.Errorf("expected the token command before the API command\n%s", got)
+			}
+			if len(headers) != 1 || headers["authorization"] != tt.header {
+				t.Errorf("export modified input headers: %v", headers)
+			}
+		})
+	}
+}
+
+func TestGenerateCurlScript_OAuth(t *testing.T) {
+	sh, err := exec.LookPath("sh")
+	if err != nil {
+		t.Skip("sh is unavailable")
+	}
+	if _, err := exec.LookPath("jq"); err != nil {
+		t.Skip("jq is unavailable")
+	}
+
+	// Use a shell function to exercise token extraction without making network requests.
+	const fakeCurl = `
+curl() {
+  for argument do
+    case "$argument" in
+      https://auth.example.com/token)
+        printf '%s' "$TOKEN_RESPONSE"
+        return "$TOKEN_STATUS"
+        ;;
+      'Authorization: Bearer '*)
+        printf '%s\n' "$argument"
+        ;;
+    esac
+  done
+}
+`
+	tests := []struct {
+		name        string
+		path        string
+		response    string
+		tokenStatus string
+		want        string
+	}{
+		{
+			name:        "default path",
+			response:    `{"access_token":"hello-123"}`,
+			tokenStatus: "0",
+			want:        "Authorization: Bearer hello-123",
+		},
+		{
+			name:        "custom path through an array",
+			path:        "data.0.token",
+			response:    `{"data":[{"token":"nested-token"}]}`,
+			tokenStatus: "0",
+			want:        "Authorization: Bearer nested-token",
+		},
+		{
+			name:        "token request fails despite a token in the response",
+			response:    `{"access_token":"must-not-send"}`,
+			tokenStatus: "22",
+		},
+		{
+			name:        "missing token",
+			response:    `{"error":"missing token"}`,
+			tokenStatus: "0",
+		},
+		{
+			name:        "malformed response",
+			response:    `{"access_token":"incomplete`,
+			tokenStatus: "0",
+		},
+		{
+			name:        "invalid token",
+			response:    `{"access_token":"bad\nheader"}`,
+			tokenStatus: "0",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			script, err := GenerateCurlScript(CurlExportRequest{
+				Method: "GET",
+				URL:    "https://api.example.com/resource",
+				Auth: &collection.AuthConfiguration{
+					Mode:      collection.AuthModeOAuth2,
+					TokenURL:  "https://auth.example.com/token",
+					TokenPath: tt.path,
+				},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(sh, "-c", fakeCurl+script)
+			cmd.Env = append(cmd.Environ(), "TOKEN_RESPONSE="+tt.response, "TOKEN_STATUS="+tt.tokenStatus)
+			output, err := cmd.CombinedOutput()
+			got := strings.TrimSpace(string(output))
+			if tt.want == "" {
+				if err == nil || strings.Contains(got, "Authorization:") {
+					t.Fatalf("expected the script to exit without calling the API, got %q (%v)", got, err)
+				}
+			} else if err != nil || got != tt.want {
+				t.Fatalf("got %q (%v), want %q", got, err, tt.want)
+			}
+		})
+	}
+}
+
+func TestGenerateCurlScript_UnsupportedTokenPath(t *testing.T) {
+	req := CurlExportRequest{
+		Method: "GET",
+		URL:    "https://api.example.com/resource",
+		Auth: &collection.AuthConfiguration{
+			Mode:      collection.AuthModeOAuth2,
+			TokenPath: "data.#(kind==\"access\").token",
+		},
+	}
+	if _, err := GenerateCurlScript(req); err == nil {
+		t.Fatal("expected an unsupported token path error")
+	}
+	req.Headers = map[string]string{"Authorization": "Basic explicit-credentials"}
+	got, err := GenerateCurlScript(req)
+	if err != nil || got != GenerateCurl(req) {
+		t.Fatalf("expected the single-command export for explicit auth, got %q (%v)", got, err)
 	}
 }
 

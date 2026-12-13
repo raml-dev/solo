@@ -227,16 +227,11 @@ func (s *Service) applyHostCookies(request *http.Request) {
 // injectAuthorization applies the selected native authentication mode.
 // If Authorization is already set, it is left untouched.
 func (s *Service) injectAuthorization(ctx context.Context, request *http.Request, authCfg *collection.AuthConfiguration, resolutionCtx resolutionContext) error {
-	if request == nil || authCfg == nil || authCfg.EffectiveMode() == collection.AuthModeNone {
+	if request == nil {
 		return nil
 	}
 
-	if strings.TrimSpace(request.Header.Get("Authorization")) != "" {
-		slog.Debug("Skipping native auth because request already defines Authorization")
-		return nil
-	}
-
-	switch authCfg.EffectiveMode() {
+	switch auth.RequestMode(authCfg, request.Header.Get("Authorization")) {
 	case collection.AuthModeBearer:
 		token := authCfg.BearerToken
 		if token == "" && authCfg.BearerTokenID != "" {
