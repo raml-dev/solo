@@ -24,6 +24,36 @@ import (
 	"github.com/wailsapp/wails/v2/pkg/runtime"
 )
 
+const (
+	TokenRequestMethod      = http.MethodPost
+	TokenRequestContentType = "application/x-www-form-urlencoded"
+)
+
+// RequestMode returns the native authentication mode that applies to the request.
+func RequestMode(config *collection.AuthConfiguration, authorization string) string {
+	if strings.TrimSpace(authorization) != "" {
+		return collection.AuthModeNone
+	}
+	return config.EffectiveMode()
+}
+
+// TokenRequestForm returns the form fields used for the OAuth token POST.
+func TokenRequestForm(template map[string]string) url.Values {
+	form := make(url.Values, len(template))
+	for key, value := range template {
+		form.Set(key, value)
+	}
+	return form
+}
+
+// TokenResponsePath returns the configured field containing the access token.
+func TokenResponsePath(config collection.AuthConfiguration) string {
+	if config.TokenPath != "" {
+		return config.TokenPath
+	}
+	return "access_token"
+}
+
 // Token represents a stored access token with its metadata.
 type Token struct {
 	AccessToken  string    `json:"access_token"`
@@ -156,20 +186,17 @@ func (m *AuthManager) DeleteBearerToken(tokenID string) error {
 }
 
 func (m *AuthManager) fetchToken(ctx context.Context, config collection.AuthConfiguration) (*Token, error) {
-	data := url.Values{}
-	for k, v := range config.Template {
-		data.Set(k, v)
-	}
+	data := TokenRequestForm(config.Template)
 
 	slog.Debug("Attempting OAuth2 token acquisition",
 		"url", config.TokenURL,
 		"params_count", len(config.Template))
 
-	req, err := http.NewRequestWithContext(ctx, "POST", config.TokenURL, strings.NewReader(data.Encode()))
+	req, err := http.NewRequestWithContext(ctx, TokenRequestMethod, config.TokenURL, strings.NewReader(data.Encode()))
 	if err != nil {
 		return nil, err
 	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	req.Header.Set("Content-Type", TokenRequestContentType)
 
 	client := &http.Client{}
 	resp, err := client.Do(req)
@@ -197,7 +224,7 @@ func (m *AuthManager) fetchToken(ctx context.Context, config collection.AuthConf
 		}
 		eventData = map[string]interface{}{
 			"url":    config.TokenURL,
-			"method": "POST",
+			"method": TokenRequestMethod,
 			"params": templateCopy,
 			"status": resp.StatusCode,
 			"body":   "[REDACTED]",
@@ -222,11 +249,7 @@ func (m *AuthManager) fetchToken(ctx context.Context, config collection.AuthConf
 
 	slog.Debug("OAuth2 response received", "body_length", len(body))
 
-	tokenPath := config.TokenPath
-	if tokenPath == "" {
-		tokenPath = "access_token"
-	}
-
+	tokenPath := TokenResponsePath(config)
 	accessToken := gjson.GetBytes(body, tokenPath).String()
 	if accessToken == "" {
 		return nil, fmt.Errorf("could not find token at path %q in response", tokenPath)

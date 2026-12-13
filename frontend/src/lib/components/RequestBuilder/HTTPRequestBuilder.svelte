@@ -20,26 +20,16 @@
   import { configurationStoreState } from "$src/lib/stores/configurationStore.svelte";
   import { environmentStoreState } from "$src/lib/stores/environmentStore.svelte";
   import { modalStack } from "$src/lib/stores/modalStackStore.svelte";
-  import { notifications } from "$src/lib/stores/notificationStore";
   import { sessionVarsStore } from "$src/lib/stores/sessionVarsStore";
   import {
     getActiveTab,
     tabStore,
     tabStoreState,
+    type CurlExport,
     type TabResponse
   } from "$src/lib/stores/tabStore.svelte";
-  import {
-    buildResolvedRequestPayload,
-    detectResponseFormat,
-    getStatusBadgeColor,
-    prettifyXml
-  } from "$src/lib/utils/http";
-  import {
-    resolveVariableEntries,
-    resolveVariableTokens,
-    type ResolvedVariableEntry
-  } from "$src/lib/utils/variableResolution";
-  import { GenerateCurl, GetSessionVars, SaveCurlFile } from "$wails/go/main/App";
+  import { detectResponseFormat, getStatusBadgeColor, prettifyXml } from "$src/lib/utils/http";
+  import { resolveVariableEntries } from "$src/lib/utils/variableResolution";
   import { collection } from "$wails/go/models";
   import ChevronDownOutline from "flowbite-svelte-icons/ChevronDownOutline.svelte";
   import FloppyDiskSolid from "flowbite-svelte-icons/FloppyDiskSolid.svelte";
@@ -65,7 +55,7 @@
   let responseHeaderView = $state("received");
   let showSaveDialog = modalStack.createModal("save-request");
   let showCurlModal = $state(false);
-  let curlPreview = $state("");
+  let curlExport = $state<CurlExport>();
   let responseHeight = $state(300);
   let responseCollapsed = $state(false);
   let isResizing = $state(false);
@@ -277,35 +267,6 @@
     onFieldChange();
   }
 
-  function getResolvedVariableEntries(
-    sessionValues: Record<string, string> = $sessionVarsStore
-  ): ResolvedVariableEntry[] {
-    return resolveVariableEntries({
-      sessionValues,
-      environmentValues: selectedEnvironment?.values,
-      collectionValues: activeCollection?.variables
-    });
-  }
-
-  function resolveRequestTokens(
-    value: string,
-    sessionValues: Record<string, string> = $sessionVarsStore
-  ): string {
-    return resolveVariableTokens(value, getResolvedVariableEntries(sessionValues));
-  }
-
-  function showUnresolvedVariableWarnings(values: string[]) {
-    const unresolved = values.flatMap((value) =>
-      [...value.matchAll(/\{\{([^{}\r\n]+?)\}\}/g)].map((match) => match[1].trim())
-    );
-
-    for (const key of [...new Set(unresolved)]) {
-      notifications.warning(
-        `Placeholder "{{${key}}}" not resolved — no value in Session, Environment, or Collection`
-      );
-    }
-  }
-
   // --- Send request ---
   async function sendRequest() {
     const tab = getActiveTab();
@@ -320,52 +281,10 @@
   }
 
   async function handleExportCurl() {
-    const tab = getActiveTab();
-    if (!tab) return;
-
-    const sessionVars = await GetSessionVars().catch(() => ({}) as Record<string, string>);
-
-    const resolvedUrl = resolveRequestTokens(tab.url, sessionVars);
-    const { body: resolvedBody, headers: resolvedHeaders } = buildResolvedRequestPayload({
-      body: tab.body,
-      headers: tab.headers,
-      resolveTokens: (value) => resolveRequestTokens(value, sessionVars)
-    });
-
-    const hasAuthorizationHeader = Object.keys(resolvedHeaders).some(
-      (key) => key.toLowerCase() === "authorization"
-    );
-    if (tab.auth.mode === "bearer" && !hasAuthorizationHeader) {
-      resolvedHeaders.Authorization = "Bearer <redacted>";
-    }
-
-    // Add cookies from the saved request as Cookie header if present
-    if (tab.collectionName && tab.requestId) {
-      const colls = collectionStoreState.collections;
-      const savedReq = colls
-        .find((c) => c.name === tab.collectionName)
-        ?.requests.find((r) => r.id === tab.requestId);
-      const cookieEntries = Object.entries(savedReq?.cookies ?? {});
-      if (cookieEntries.length > 0) {
-        resolvedHeaders["Cookie"] = cookieEntries.map(([k, v]) => `${k}=${v}`).join("; ");
-      }
-    }
-
-    // Warn about unresolved placeholders
-    showUnresolvedVariableWarnings([resolvedUrl, resolvedBody, ...Object.values(resolvedHeaders)]);
-
-    try {
-      const curl = await GenerateCurl({
-        method: tab.verb,
-        url: resolvedUrl,
-        headers: resolvedHeaders,
-        body: resolvedBody
-      });
-      curlPreview = curl;
-      showCurlModal = true;
-    } catch (err) {
-      notifications.error("Failed to generate cURL", String(err));
-    }
+    const curl = await tabStore.exportActiveTabCurl();
+    if (curl === undefined) return;
+    curlExport = curl;
+    showCurlModal = true;
   }
 
   function getResponseFormat(currentResponse: TabResponse | null): "json" | "xml" | "text" {
@@ -480,9 +399,15 @@
           class="h-8 shrink-0 border-none bg-transparent text-neutral-800 inset-ring-primary-500 focus-within:inset-ring-1 focus-within:outline-hidden hover:bg-neutral-200 hover:text-neutral-800 focus:ring-0 focus:outline-hidden dark:border-none dark:bg-transparent dark:text-neutral-100 dark:hover:text-neutral-100"
           size="xs"
           title="Export as cURL"
+          disabled={tabStoreState.curlExport !== null}
           onclick={handleExportCurl}
         >
-          <TerminalSolid class="m-1 h-4 w-4 shrink-0" /><span>Export curl</span>
+          {#if tabStoreState.curlExport === "generating"}
+            <Spinner size="4" class="m-1 shrink-0" />
+          {:else}
+            <TerminalSolid class="m-1 h-4 w-4 shrink-0" />
+          {/if}
+          <span>Export curl</span>
         </Button>
       </div>
     </div>
@@ -807,23 +732,21 @@
   </div>
 {/if}
 
-{#if showCurlModal}
+{#if showCurlModal && curlExport}
   <Modal title="Export as cURL" bind:open={showCurlModal} size="xl">
     <div class="h-80 overflow-hidden rounded border border-neutral-200 dark:border-neutral-700">
-      <CodeMirrorEditor value={curlPreview} language="text" readOnly showCopyPaste />
+      <CodeMirrorEditor value={curlExport.preview} language="text" readOnly showCopyPaste />
     </div>
     {#snippet footer()}
       <div class="flex w-full gap-2">
         <Button
           color="primary"
-          onclick={async () => {
-            try {
-              await SaveCurlFile(curlPreview, "request.sh");
-            } catch (err) {
-              notifications.error("Failed to save file", String(err));
-            }
-          }}
+          disabled={tabStoreState.curlExport !== null}
+          onclick={() => curlExport?.download()}
         >
+          {#if tabStoreState.curlExport === "saving"}
+            <Spinner size="4" class="me-2" />
+          {/if}
           Download .sh
         </Button>
       </div>
