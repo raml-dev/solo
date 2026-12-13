@@ -637,8 +637,11 @@ func (a *App) ImportSoloEnvironment(path string, overwrite bool) error {
 	return nil
 }
 
-// GenerateCurl converts a resolved HTTP request into a multi-line cURL command string.
+// GenerateCurl exports the API request and its OAuth token request when applicable.
 func (a *App) GenerateCurl(req exporter.CurlExportRequest) (string, error) {
+	if req.Download {
+		return exporter.GenerateCurlScript(req)
+	}
 	return exporter.GenerateCurl(req), nil
 }
 

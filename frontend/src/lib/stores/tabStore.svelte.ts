@@ -5,6 +5,7 @@
 
 import type { InputFormat } from "$src/lib/components/RequestBuilder/types";
 import { collectionStore, collectionStoreState } from "$src/lib/stores/collectionStore.svelte";
+import { environmentStoreState } from "$src/lib/stores/environmentStore.svelte";
 import { notifications } from "$src/lib/stores/notificationStore";
 import { sessionVarsStore } from "$src/lib/stores/sessionVarsStore";
 import {
@@ -14,16 +15,29 @@ import {
   TAB_STORAGE_KEY
 } from "$src/lib/utils/constants";
 import { filterInPlace } from "$src/lib/utils/helpers";
-import { detectResponseFormat, getHttpStatusString, prettyPrint } from "$src/lib/utils/http";
+import {
+  buildResolvedRequestPayload,
+  detectResponseFormat,
+  getHttpStatusString,
+  prettyPrint
+} from "$src/lib/utils/http";
+import {
+  createResolvedVariableEntryMap,
+  resolveVariableEntries,
+  resolveVariableTokens
+} from "$src/lib/utils/variableResolution";
 import {
   CancelExecute,
   CancelRunner,
   Execute,
+  GenerateCurl,
+  GetSessionVars,
   RevealBearerToken,
-  RunParallel
+  RunParallel,
+  SaveCurlFile
 } from "$wails/go/main/App";
 import type { configuration as conf } from "$wails/go/models";
-import { collection, main, runner } from "$wails/go/models";
+import { collection, exporter, main, runner } from "$wails/go/models";
 import { EventsOff, EventsOn } from "$wails/runtime";
 import { SvelteDate, SvelteSet } from "svelte/reactivity";
 
@@ -86,13 +100,14 @@ export interface TabState {
 interface TabStoreState {
   tabs: TabState[];
   activeTabIndex: number; // -1 when no active tab
+  curlExport: "generating" | "saving" | null;
 }
 
 export const tabStoreState: TabStoreState = $state(initState());
 
 function stateWithoutTransientSecrets(state: TabStoreState) {
   return {
-    ...state,
+    activeTabIndex: state.activeTabIndex,
     tabs: state.tabs.map((t) => {
       const tabCopy = {
         ...t,
@@ -112,6 +127,7 @@ function initState() {
   const localStorageData = localStorage.getItem(TAB_STORAGE_KEY);
   if (localStorageData) {
     const state = JSON.parse(localStorageData) as TabStoreState;
+    state.curlExport = null;
     // Ensure loading is always false on startup
     state.tabs.forEach((t) => {
       t.auth = normalizeAuthConfiguration(t.auth);
@@ -136,7 +152,8 @@ function initState() {
   }
   return {
     tabs: [],
-    activeTabIndex: -1
+    activeTabIndex: -1,
+    curlExport: null
   } as TabStoreState;
 }
 
@@ -591,6 +608,89 @@ export async function executeActiveTab() {
   }
 }
 
+export interface CurlExport {
+  preview: string;
+  download: () => Promise<void>;
+}
+
+async function exportActiveTabCurl(): Promise<CurlExport | undefined> {
+  const tab = getActiveTab();
+  if (!tab || tabStoreState.curlExport) return;
+
+  tabStoreState.curlExport = "generating";
+  try {
+    const activeCollection = collectionStoreState.collections.find(
+      (collection) => collection.name === tab.collectionName
+    );
+    const selectedEnvironment = environmentStoreState.environments.find(
+      (environment) => environment.name === environmentStoreState.selectedEnvironmentName
+    );
+    const sessionValues = await GetSessionVars().catch(() => ({}));
+    const entries = createResolvedVariableEntryMap(
+      resolveVariableEntries({
+        sessionValues,
+        environmentValues: selectedEnvironment?.values,
+        collectionValues: activeCollection?.variables
+      })
+    );
+    const resolveTokens = (value: string) => resolveVariableTokens(value, entries);
+    const url = resolveTokens(tab.url);
+    const { body, headers } = buildResolvedRequestPayload({
+      body: tab.body,
+      headers: tab.headers,
+      resolveTokens
+    });
+
+    const savedRequest = activeCollection?.requests.find((request) => request.id === tab.requestId);
+    const cookies = Object.entries(savedRequest?.cookies ?? {});
+    if (cookies.length > 0) {
+      headers.Cookie = cookies.map(([key, value]) => `${key}=${value}`).join("; ");
+    }
+
+    const unresolved = [url, body, ...Object.values(headers)].flatMap((value) =>
+      [...value.matchAll(/\{\{([^{}\r\n]+?)\}\}/g)].map((match) => match[1].trim())
+    );
+    for (const key of new Set(unresolved)) {
+      notifications.warning(
+        `Placeholder "{{${key}}}" not resolved — no value in Session, Environment, or Collection`
+      );
+    }
+
+    const request = new exporter.CurlExportRequest({ method: tab.verb, url, headers, body });
+    const auth = {
+      mode: tab.auth.mode,
+      enabled: tab.auth.enabled,
+      tokenUrl: resolveTokens(tab.auth.tokenUrl ?? ""),
+      template: { ...tab.auth.template },
+      tokenPath: tab.auth.tokenPath
+    };
+    // Include auth even when the local Wails model predates the optional field.
+    const exportRequest = Object.assign(request, { auth });
+    const preview = await GenerateCurl(exportRequest);
+    return { preview, download: () => saveCurlExport(exportRequest) };
+  } catch (error) {
+    notifications.error("Failed to generate cURL", String(error));
+  } finally {
+    tabStoreState.curlExport = null;
+  }
+}
+
+async function saveCurlExport(request: exporter.CurlExportRequest): Promise<void> {
+  if (tabStoreState.curlExport) return;
+  tabStoreState.curlExport = "saving";
+  try {
+    const downloadRequest = Object.assign(new exporter.CurlExportRequest(request), request, {
+      download: true
+    });
+    const content = await GenerateCurl(downloadRequest);
+    await SaveCurlFile(content, "request.sh");
+  } catch (error) {
+    notifications.error("Failed to save file", String(error));
+  } finally {
+    tabStoreState.curlExport = null;
+  }
+}
+
 export async function cancelActiveTab() {
   const tab = getActiveTab();
   if (!tab || !tab.loading) return;
@@ -680,6 +780,7 @@ export const tabStore = {
   storeTabsInLocalStorage,
   revealBearerToken,
   executeActiveTab,
+  exportActiveTabCurl,
   cancelActiveTab,
   startRunnerActiveTab,
   cancelRunnerActiveTab
