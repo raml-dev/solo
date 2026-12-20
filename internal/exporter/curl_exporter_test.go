@@ -179,6 +179,7 @@ func TestGenerateCurl_Authentication(t *testing.T) {
 			"scope":         "read write+logs",
 			"client_secret": "literal-secret",
 			"vendor-key":    "{{session_secret}}",
+			"vendor_key":    "another-secret",
 		},
 	}
 
@@ -204,7 +205,7 @@ func TestGenerateCurl_Authentication(t *testing.T) {
 			name:         "explicit basic skips native oauth",
 			auth:         oauth,
 			header:       "basic dXNlcjpwYXNz",
-			want:         []string{"authorization: Basic <BASE64_CREDENTIALS>"},
+			want:         []string{"BASE64_CREDENTIALS='<BASE64_CREDENTIALS>'\n\ncurl", `-H "authorization: Basic ${BASE64_CREDENTIALS}"`},
 			wantAbsent:   []string{"dXNlcjpwYXNz", oauth.TokenURL, "ACCESS_TOKEN"},
 			commandCount: 1,
 		},
@@ -234,19 +235,20 @@ func TestGenerateCurl_Authentication(t *testing.T) {
 				"Content-Type: application/x-www-form-urlencoded",
 				"--data-urlencode 'grant_type=client_credentials'",
 				"--data-urlencode 'scope=read write+logs'",
-				"--data-urlencode 'client_secret=<CLIENT_SECRET>'",
-				"--data-urlencode 'vendor-key=<VENDOR_KEY>'",
+				"CLIENT_SECRET='<CLIENT_SECRET>'\nOAUTH_VENDOR_KEY='<OAUTH_VENDOR_KEY>'\nOAUTH_VENDOR_KEY_2='<OAUTH_VENDOR_KEY_2>'\nACCESS_TOKEN='<your access token>'\n\n",
+				`--data-urlencode "client_secret=${CLIENT_SECRET}"`,
+				`--data-urlencode "vendor-key=${OAUTH_VENDOR_KEY}"`,
+				`--data-urlencode "vendor_key=${OAUTH_VENDOR_KEY_2}"`,
 				`value at "result.token"`,
-				"ACCESS_TOKEN='<your access token>'\n\ncurl",
 				`-H "Authorization: Bearer ${ACCESS_TOKEN}"`,
 			},
-			wantAbsent:   []string{"authorization: ", "literal-secret", "{{session_secret}}"},
+			wantAbsent:   []string{"authorization: ", "literal-secret", "{{session_secret}}", "another-secret"},
 			commandCount: 2,
 		},
 		{
 			name:         "oauth with default token path",
 			auth:         &collection.AuthConfiguration{Mode: collection.AuthModeOAuth2},
-			want:         []string{"<TOKEN_URL>", `value at "access_token"`},
+			want:         []string{"TOKEN_URL='<TOKEN_URL>'", `"${TOKEN_URL}"`, `value at "access_token"`},
 			commandCount: 2,
 		},
 	}
@@ -300,8 +302,13 @@ curl() {
   for argument do
     case "$argument" in
       https://auth.example.com/token)
-        printf '%s' "$TOKEN_RESPONSE"
-        return "$TOKEN_STATUS"
+        for field do
+          if [ "$field" = "client_secret=$EXPECTED_SECRET" ]; then
+            printf '%s' "$TOKEN_RESPONSE"
+            return "$TOKEN_STATUS"
+          fi
+        done
+        return 2
         ;;
       'Authorization: Bearer '*)
         printf '%s\n' "$argument"
@@ -361,17 +368,21 @@ curl() {
 					Mode:      collection.AuthModeOAuth2,
 					TokenURL:  "https://auth.example.com/token",
 					TokenPath: tt.path,
+					Template:  map[string]string{"client_secret": "secret-from-solo"},
 				},
 			})
 			if err != nil {
 				t.Fatal(err)
 			}
 			if !strings.Contains(script, "\n  curl --disable --fail --silent --show-error") ||
-				!strings.Contains(script, `-H "Authorization: Bearer ${ACCESS_TOKEN}"`) {
+				!strings.Contains(script, `-H "Authorization: Bearer ${ACCESS_TOKEN}"`) ||
+				strings.Contains(script, "secret-from-solo") {
 				t.Fatalf("unexpected OAuth shell script format\n%s", script)
 			}
+			const secret = `demo '$secret & more`
+			script = strings.Replace(script, "'<CLIENT_SECRET>'", "'"+escapeSingleQuote(secret)+"'", 1)
 			cmd := exec.Command(sh, "-c", fakeCurl+script)
-			cmd.Env = append(cmd.Environ(), "TOKEN_RESPONSE="+tt.response, "TOKEN_STATUS="+tt.tokenStatus)
+			cmd.Env = append(cmd.Environ(), "TOKEN_RESPONSE="+tt.response, "TOKEN_STATUS="+tt.tokenStatus, "EXPECTED_SECRET="+secret)
 			output, err := cmd.CombinedOutput()
 			got := strings.TrimSpace(string(output))
 			if tt.want == "" {
