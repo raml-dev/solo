@@ -196,7 +196,7 @@ func TestGenerateCurl_Authentication(t *testing.T) {
 				Mode:        collection.AuthModeBearer,
 				BearerToken: "live-token",
 			},
-			want:         []string{"Authorization: Bearer <ACCESS_TOKEN>"},
+			want:         []string{"ACCESS_TOKEN='<your access token>'\n\ncurl", `-H "Authorization: Bearer ${ACCESS_TOKEN}"`},
 			wantAbsent:   []string{"live-token"},
 			commandCount: 1,
 		},
@@ -205,14 +205,14 @@ func TestGenerateCurl_Authentication(t *testing.T) {
 			auth:         oauth,
 			header:       "basic dXNlcjpwYXNz",
 			want:         []string{"authorization: Basic <BASE64_CREDENTIALS>"},
-			wantAbsent:   []string{"dXNlcjpwYXNz", oauth.TokenURL},
+			wantAbsent:   []string{"dXNlcjpwYXNz", oauth.TokenURL, "ACCESS_TOKEN"},
 			commandCount: 1,
 		},
 		{
 			name:         "explicit bearer skips native oauth",
 			auth:         oauth,
 			header:       "Bearer live-token",
-			want:         []string{"authorization: Bearer <ACCESS_TOKEN>"},
+			want:         []string{"ACCESS_TOKEN='<your access token>'\n\ncurl", `-H "authorization: Bearer ${ACCESS_TOKEN}"`},
 			wantAbsent:   []string{"live-token", oauth.TokenURL},
 			commandCount: 1,
 		},
@@ -237,7 +237,8 @@ func TestGenerateCurl_Authentication(t *testing.T) {
 				"--data-urlencode 'client_secret=<CLIENT_SECRET>'",
 				"--data-urlencode 'vendor-key=<VENDOR_KEY>'",
 				`value at "result.token"`,
-				"Authorization: Bearer <ACCESS_TOKEN>",
+				"ACCESS_TOKEN='<your access token>'\n\ncurl",
+				`-H "Authorization: Bearer ${ACCESS_TOKEN}"`,
 			},
 			wantAbsent:   []string{"authorization: ", "literal-secret", "{{session_secret}}"},
 			commandCount: 2,
@@ -364,6 +365,10 @@ curl() {
 			})
 			if err != nil {
 				t.Fatal(err)
+			}
+			if !strings.Contains(script, "\n  curl --disable --fail --silent --show-error") ||
+				!strings.Contains(script, `-H "Authorization: Bearer ${ACCESS_TOKEN}"`) {
+				t.Fatalf("unexpected OAuth shell script format\n%s", script)
 			}
 			cmd := exec.Command(sh, "-c", fakeCurl+script)
 			cmd.Env = append(cmd.Environ(), "TOKEN_RESPONSE="+tt.response, "TOKEN_STATUS="+tt.tokenStatus)

@@ -32,15 +32,16 @@ var (
 )
 
 type curlRenderOptions struct {
-	form           url.Values
-	captureToken   bool
-	useAccessToken bool
+	form         url.Values
+	captureToken bool
 }
+
+const bearerPlaceholder = "Bearer <ACCESS_TOKEN>"
 
 // GenerateCurl renders a resolved HTTP request and its OAuth token request, when needed.
 func GenerateCurl(req CurlExportRequest) string {
 	req, useOAuth := prepareCurlAuthorization(req)
-	requestCurl := renderCurl(req, curlRenderOptions{})
+	requestCurl := renderManualCurl(req)
 	if !useOAuth {
 		return requestCurl
 	}
@@ -51,7 +52,7 @@ func GenerateCurl(req CurlExportRequest) string {
 		"# 1. Fill in the placeholders and obtain the access token.",
 		renderCurl(tokenRequest, curlRenderOptions{form: form}),
 		"",
-		"# 2. Replace <ACCESS_TOKEN> with the value at " + tokenPath + " in the token response.",
+		"# 2. Set ACCESS_TOKEN to the value at " + tokenPath + " in the token response.",
 		requestCurl,
 	}, "\n")
 }
@@ -60,7 +61,7 @@ func GenerateCurl(req CurlExportRequest) string {
 func GenerateCurlScript(req CurlExportRequest) (string, error) {
 	req, useOAuth := prepareCurlAuthorization(req)
 	if !useOAuth {
-		return renderCurl(req, curlRenderOptions{}), nil
+		return renderManualCurl(req), nil
 	}
 
 	tokenPath := auth.TokenResponsePath(*req.Auth)
@@ -69,7 +70,7 @@ func GenerateCurlScript(req CurlExportRequest) (string, error) {
 	}
 	tokenRequest, form := prepareCurlTokenRequest(*req.Auth)
 	tokenCurl := renderCurl(tokenRequest, curlRenderOptions{form: form, captureToken: true})
-	requestCurl := renderCurl(req, curlRenderOptions{useAccessToken: true})
+	requestCurl := renderCurl(req, curlRenderOptions{})
 
 	return fmt.Sprintf(`#!/bin/sh
 # Fill in any placeholders before running this script.
@@ -86,7 +87,7 @@ if ! token_response=$(
   exit 1
 fi
 
-if ! access_token=$(printf '%%s' "$token_response" | jq -ers --arg path '%s' '
+if ! ACCESS_TOKEN=$(printf '%%s' "$token_response" | jq -ers --arg path '%s' '
   select(length == 1) | .[0] |
   reduce ($path | split(".")[]) as $key (.;
     if type == "object" then .[$key]
@@ -119,7 +120,7 @@ func prepareCurlAuthorization(req CurlExportRequest) (CurlExportRequest, bool) {
 		case "basic":
 			req.Headers[key] = "Basic <BASE64_CREDENTIALS>"
 		case "bearer":
-			req.Headers[key] = "Bearer <ACCESS_TOKEN>"
+			req.Headers[key] = bearerPlaceholder
 		}
 	}
 
@@ -131,7 +132,7 @@ func prepareCurlAuthorization(req CurlExportRequest) (CurlExportRequest, bool) {
 		if req.Headers == nil {
 			req.Headers = make(map[string]string)
 		}
-		req.Headers["Authorization"] = "Bearer <ACCESS_TOKEN>"
+		req.Headers["Authorization"] = bearerPlaceholder
 	}
 
 	return req, mode == collection.AuthModeOAuth2
@@ -164,16 +165,26 @@ func prepareCurlTokenRequest(config collection.AuthConfiguration) (CurlExportReq
 	}, form
 }
 
+func renderManualCurl(req CurlExportRequest) string {
+	command := renderCurl(req, curlRenderOptions{})
+	for key, value := range req.Headers {
+		if strings.EqualFold(key, "Authorization") && value == bearerPlaceholder {
+			return "ACCESS_TOKEN='<your access token>'\n\n" + command
+		}
+	}
+	return command
+}
+
 // Header keys are sorted alphabetically for deterministic output.
 // Single quotes inside URL, header values, and body are escaped with the '\” technique.
 func renderCurl(req CurlExportRequest, opts curlRenderOptions) string {
 	command := "curl"
+	indent := ""
 	if opts.captureToken {
 		command += " --disable --fail --silent --show-error"
+		indent = "  "
 	}
-	lines := []string{command + " \\"}
-	lines = append(lines, "  -X "+req.Method+" \\")
-	lines = append(lines, "  '"+escapeSingleQuote(req.URL)+"'")
+	lines := []string{command, "  -X " + req.Method, "  '" + escapeSingleQuote(req.URL) + "'"}
 
 	// Sort header keys for deterministic output
 	keys := make([]string, 0, len(req.Headers))
@@ -183,12 +194,12 @@ func renderCurl(req CurlExportRequest, opts curlRenderOptions) string {
 	sort.Strings(keys)
 
 	for _, k := range keys {
-		if opts.useAccessToken && k == "Authorization" {
-			lines = append(lines, `  -H "Authorization: Bearer $access_token"`)
-			continue
-		}
 		v := req.Headers[k]
-		lines = append(lines, "  -H '"+escapeSingleQuote(k+": "+v)+"'")
+		if strings.EqualFold(k, "Authorization") && v == bearerPlaceholder {
+			lines = append(lines, "  -H \""+k+": Bearer ${ACCESS_TOKEN}\"")
+		} else {
+			lines = append(lines, "  -H '"+escapeSingleQuote(k+": "+v)+"'")
+		}
 	}
 
 	if req.Body != "" {
@@ -200,24 +211,7 @@ func renderCurl(req CurlExportRequest, opts curlRenderOptions) string {
 		lines = append(lines, "  --data-urlencode '"+escapeSingleQuote(field)+"'")
 	}
 
-	// Append " \" to all lines except the last
-	result := make([]string, len(lines))
-	for i, line := range lines {
-		if i < len(lines)-1 {
-			// Lines that already end with " \" (method line) stay as-is;
-			// other lines need the continuation appended.
-			if !strings.HasSuffix(line, "\\") {
-				result[i] = line + " \\"
-			} else {
-				result[i] = line
-			}
-		} else {
-			// Last line: strip any trailing " \" that might have been added
-			result[i] = strings.TrimSuffix(line, " \\")
-		}
-	}
-
-	return strings.Join(result, "\n")
+	return indent + strings.Join(lines, " \\\n"+indent)
 }
 
 // escapeSingleQuote replaces ' with '\” for use inside single-quoted shell strings.
