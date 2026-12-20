@@ -32,50 +32,61 @@ var (
 )
 
 type curlRenderOptions struct {
-	form         url.Values
+	formArgs     []string
+	urlVariable  string
 	captureToken bool
 }
 
-const bearerPlaceholder = "Bearer <ACCESS_TOKEN>"
+const (
+	basicPlaceholder  = "Basic <BASE64_CREDENTIALS>"
+	bearerPlaceholder = "Bearer <ACCESS_TOKEN>"
+)
 
 // GenerateCurl renders a resolved HTTP request and its OAuth token request, when needed.
 func GenerateCurl(req CurlExportRequest) string {
 	req, useOAuth := prepareCurlAuthorization(req)
-	requestCurl := renderManualCurl(req)
+	requestCurl := renderCurl(req, curlRenderOptions{})
+	assignments := curlAuthorizationAssignments(req)
 	if !useOAuth {
-		return requestCurl
+		return withCurlAssignments(assignments, requestCurl)
 	}
 
-	tokenRequest, form := prepareCurlTokenRequest(*req.Auth)
+	tokenRequest, tokenOptions, tokenAssignments := prepareCurlTokenRequest(*req.Auth)
 	tokenPath := strconv.Quote(auth.TokenResponsePath(*req.Auth))
-	return strings.Join([]string{
-		"# 1. Fill in the placeholders and obtain the access token.",
-		renderCurl(tokenRequest, curlRenderOptions{form: form}),
+	preview := strings.Join([]string{
+		"# 1. Fill in the token request variables and run this command.",
+		renderCurl(tokenRequest, tokenOptions),
 		"",
-		"# 2. Set ACCESS_TOKEN to the value at " + tokenPath + " in the token response.",
+		"# 2. Set ACCESS_TOKEN to the value at " + tokenPath + " before running this command.",
 		requestCurl,
 	}, "\n")
+	return withCurlAssignments(append(tokenAssignments, assignments...), preview)
 }
 
 // GenerateCurlScript renders an OAuth export that fetches its own access token.
 func GenerateCurlScript(req CurlExportRequest) (string, error) {
 	req, useOAuth := prepareCurlAuthorization(req)
 	if !useOAuth {
-		return renderManualCurl(req), nil
+		return withCurlAssignments(curlAuthorizationAssignments(req), renderCurl(req, curlRenderOptions{})), nil
 	}
 
 	tokenPath := auth.TokenResponsePath(*req.Auth)
 	if !curlScriptTokenPath.MatchString(tokenPath) {
 		return "", fmt.Errorf("cannot download an automatic OAuth script for token path %q; use a dotted path such as access_token or data.0.token, or copy the preview", tokenPath)
 	}
-	tokenRequest, form := prepareCurlTokenRequest(*req.Auth)
-	tokenCurl := renderCurl(tokenRequest, curlRenderOptions{form: form, captureToken: true})
+	tokenRequest, tokenOptions, assignments := prepareCurlTokenRequest(*req.Auth)
+	tokenOptions.captureToken = true
+	tokenCurl := renderCurl(tokenRequest, tokenOptions)
 	requestCurl := renderCurl(req, curlRenderOptions{})
+	variableBlock := ""
+	if len(assignments) > 0 {
+		variableBlock = "# Fill in these placeholders before running this script.\n" +
+			withCurlAssignments(assignments, "")
+	}
 
 	return fmt.Sprintf(`#!/bin/sh
-# Fill in any placeholders before running this script.
 
-if ! command -v jq >/dev/null 2>&1; then
+%sif ! command -v jq >/dev/null 2>&1; then
   printf '%%s\n' 'OAuth token extraction requires jq.' >&2
   exit 1
 fi
@@ -101,7 +112,7 @@ fi
 unset token_response
 
 %s
-`, tokenCurl, tokenPath, requestCurl), nil
+`, variableBlock, tokenCurl, tokenPath, requestCurl), nil
 }
 
 func prepareCurlAuthorization(req CurlExportRequest) (CurlExportRequest, bool) {
@@ -118,7 +129,7 @@ func prepareCurlAuthorization(req CurlExportRequest) (CurlExportRequest, bool) {
 		authorization = value
 		switch strings.ToLower(fields[0]) {
 		case "basic":
-			req.Headers[key] = "Basic <BASE64_CREDENTIALS>"
+			req.Headers[key] = basicPlaceholder
 		case "bearer":
 			req.Headers[key] = bearerPlaceholder
 		}
@@ -138,17 +149,24 @@ func prepareCurlAuthorization(req CurlExportRequest) (CurlExportRequest, bool) {
 	return req, mode == collection.AuthModeOAuth2
 }
 
-func prepareCurlTokenRequest(config collection.AuthConfiguration) (CurlExportRequest, url.Values) {
-	tokenURL := config.TokenURL
-	if strings.TrimSpace(tokenURL) == "" {
-		tokenURL = "<TOKEN_URL>"
+func prepareCurlTokenRequest(config collection.AuthConfiguration) (CurlExportRequest, curlRenderOptions, []string) {
+	var opts curlRenderOptions
+	var assignments []string
+	if strings.TrimSpace(config.TokenURL) == "" {
+		opts.urlVariable = "TOKEN_URL"
+		assignments = append(assignments, "TOKEN_URL='<TOKEN_URL>'")
 	}
+	usedNames := make(map[string]bool)
 	form := auth.TokenRequestForm(config.Template)
-	for key, values := range form {
+	for _, key := range slices.Sorted(maps.Keys(form)) {
+		// cURL expects the field name to be encoded and encodes the value itself.
+		field := url.QueryEscape(key) + "="
+		value := form.Get(key)
 		// The template allows arbitrary parameters. Only export known public literal values.
 		switch key {
 		case "grant_type", "client_id", "scope":
-			if !strings.Contains(values[0], "{{") {
+			if !strings.Contains(value, "{{") {
+				opts.formArgs = append(opts.formArgs, "'"+escapeSingleQuote(field+value)+"'")
 				continue
 			}
 		}
@@ -156,21 +174,47 @@ func prepareCurlTokenRequest(config collection.AuthConfiguration) (CurlExportReq
 		if placeholder == "" {
 			placeholder = "VALUE"
 		}
-		form.Set(key, "<"+placeholder+">")
+		name := placeholder
+		switch key {
+		case "grant_type", "client_id", "scope", "client_secret":
+		default:
+			// Provider-specific fields must not overwrite variables such as PATH or ACCESS_TOKEN.
+			name = "OAUTH_" + placeholder
+		}
+		base := name
+		for suffix := 2; usedNames[name]; suffix++ {
+			name = fmt.Sprintf("%s_%d", base, suffix)
+		}
+		usedNames[name] = true
+		assignments = append(assignments, name+"='<"+name+">'")
+		opts.formArgs = append(opts.formArgs, "\""+field+shellVariable(name)+"\"")
 	}
 	return CurlExportRequest{
 		Method:  auth.TokenRequestMethod,
-		URL:     tokenURL,
+		URL:     config.TokenURL,
 		Headers: map[string]string{"Content-Type": auth.TokenRequestContentType},
-	}, form
+	}, opts, assignments
 }
 
-func renderManualCurl(req CurlExportRequest) string {
-	command := renderCurl(req, curlRenderOptions{})
+func curlAuthorizationAssignments(req CurlExportRequest) []string {
+	assignments := make(map[string]bool)
 	for key, value := range req.Headers {
-		if strings.EqualFold(key, "Authorization") && value == bearerPlaceholder {
-			return "ACCESS_TOKEN='<your access token>'\n\n" + command
+		if !strings.EqualFold(key, "Authorization") {
+			continue
 		}
+		switch value {
+		case basicPlaceholder:
+			assignments["BASE64_CREDENTIALS='<BASE64_CREDENTIALS>'"] = true
+		case bearerPlaceholder:
+			assignments["ACCESS_TOKEN='<your access token>'"] = true
+		}
+	}
+	return slices.Sorted(maps.Keys(assignments))
+}
+
+func withCurlAssignments(assignments []string, command string) string {
+	if len(assignments) > 0 {
+		return strings.Join(assignments, "\n") + "\n\n" + command
 	}
 	return command
 }
@@ -184,7 +228,11 @@ func renderCurl(req CurlExportRequest, opts curlRenderOptions) string {
 		command += " --disable --fail --silent --show-error"
 		indent = "  "
 	}
-	lines := []string{command, "  -X " + req.Method, "  '" + escapeSingleQuote(req.URL) + "'"}
+	urlArg := "'" + escapeSingleQuote(req.URL) + "'"
+	if opts.urlVariable != "" {
+		urlArg = "\"" + shellVariable(opts.urlVariable) + "\""
+	}
+	lines := []string{command, "  -X " + req.Method, "  " + urlArg}
 
 	// Sort header keys for deterministic output
 	keys := make([]string, 0, len(req.Headers))
@@ -195,23 +243,31 @@ func renderCurl(req CurlExportRequest, opts curlRenderOptions) string {
 
 	for _, k := range keys {
 		v := req.Headers[k]
-		if strings.EqualFold(k, "Authorization") && v == bearerPlaceholder {
-			lines = append(lines, "  -H \""+k+": Bearer ${ACCESS_TOKEN}\"")
-		} else {
-			lines = append(lines, "  -H '"+escapeSingleQuote(k+": "+v)+"'")
+		if strings.EqualFold(k, "Authorization") {
+			switch v {
+			case bearerPlaceholder:
+				lines = append(lines, "  -H \""+k+": Bearer "+shellVariable("ACCESS_TOKEN")+"\"")
+				continue
+			case basicPlaceholder:
+				lines = append(lines, "  -H \""+k+": Basic "+shellVariable("BASE64_CREDENTIALS")+"\"")
+				continue
+			}
 		}
+		lines = append(lines, "  -H '"+escapeSingleQuote(k+": "+v)+"'")
 	}
 
 	if req.Body != "" {
 		lines = append(lines, "  -d '"+escapeSingleQuote(req.Body)+"'")
 	}
-	for _, key := range slices.Sorted(maps.Keys(opts.form)) {
-		// cURL expects the field name to be encoded and encodes the value itself.
-		field := url.QueryEscape(key) + "=" + opts.form.Get(key)
-		lines = append(lines, "  --data-urlencode '"+escapeSingleQuote(field)+"'")
+	for _, argument := range opts.formArgs {
+		lines = append(lines, "  --data-urlencode "+argument)
 	}
 
 	return indent + strings.Join(lines, " \\\n"+indent)
+}
+
+func shellVariable(name string) string {
+	return "$" + "{" + name + "}"
 }
 
 // escapeSingleQuote replaces ' with '\” for use inside single-quoted shell strings.
