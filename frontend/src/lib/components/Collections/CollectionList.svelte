@@ -20,7 +20,9 @@
   import CodeMirrorEditor from "$src/lib/components/RequestBuilder/CodeMirrorEditor.svelte";
   import {
     collectionTreeUI,
-    collectionTreeUIState
+    collectionTreeUIState,
+    resolveActiveRequestLocation,
+    scrollToActiveRequestInTree
   } from "$src/lib/features/collections/collectionTreeUI.svelte";
   import {
     collectionImportStore,
@@ -54,7 +56,7 @@
   import Modal from "flowbite-svelte/Modal.svelte";
   import Select from "flowbite-svelte/Select.svelte";
   import Spinner from "flowbite-svelte/Spinner.svelte";
-  import { onDestroy, onMount } from "svelte";
+  import { getAbortSignal, onDestroy, onMount, tick, untrack } from "svelte";
   import { SvelteSet } from "svelte/reactivity";
 
   interface Props {
@@ -126,6 +128,7 @@
   let expandedFolders = new SvelteSet<string>();
   let searchQuery = $state("");
   let isCollapsed = $state(false);
+  let collectionScrollPane = $state<HTMLDivElement>();
   let gitStatusCollectionId: string | null = $state(null);
   let gitStatusCollectionName: string | null = $state(null);
   let syncingCollections: Set<string> = $state(new Set());
@@ -366,9 +369,10 @@
   }
 
   async function handleRenameCollection() {
-    if (!renameTarget) return;
+    const currentName = renameTarget;
+    if (!currentName) return;
     const trimmed = renameCollectionName.trim();
-    if (!trimmed || trimmed === renameTarget) {
+    if (!trimmed || trimmed === currentName) {
       closeRenameDialog();
       return;
     }
@@ -382,9 +386,9 @@
     }
 
     try {
-      await collectionStore.renameCollection(renameTarget, trimmed);
-      if (expandedCollections.has(renameTarget)) {
-        expandedCollections.delete(renameTarget);
+      await collectionStore.renameCollection(currentName, trimmed);
+      tabStore.renameTabsByCollection(currentName, trimmed);
+      if (expandedCollections.delete(currentName)) {
         expandedCollections.add(trimmed);
       }
       closeRenameDialog();
@@ -794,8 +798,30 @@
     collectionTreeUI.closeFolderContextMenu();
   });
   let collections = $derived(collectionStoreState.collections);
-  // Highlight in sidebar is driven by the active tab, not the collectionStore selection
-  let selectedRequestId = $derived(getActiveTab()?.requestId ?? null);
+  let activeRequestLocation = $derived(resolveActiveRequestLocation(collections, getActiveTab()));
+  // A refresh that leaves the active request in the same place should not reopen its branch.
+  let activeRequestRevealKey = $derived(
+    activeRequestLocation && JSON.stringify(activeRequestLocation)
+  );
+
+  $effect(() => {
+    const pane = collectionScrollPane;
+    if (!pane || !activeRequestRevealKey) return;
+
+    const location = untrack(() => activeRequestLocation);
+    if (!location) return;
+
+    // Don't subscribe to expansion state: the user can still collapse this path manually.
+    untrack(() => {
+      expandedCollections.add(location.collectionName);
+      for (const folderId of location.folderIds) expandedFolders.add(folderId);
+    });
+
+    const signal = getAbortSignal();
+    void tick().then(() => {
+      if (!signal.aborted) scrollToActiveRequestInTree(pane);
+    });
+  });
 
   let normalizedQuery = $derived(searchQuery.trim().toLowerCase());
   let isSearching = $derived(normalizedQuery.length > 0);
@@ -1128,7 +1154,7 @@
   />
 
   {#if !isCollapsed}
-    <div class="min-h-0 flex-1 overflow-y-auto p-2">
+    <div bind:this={collectionScrollPane} class="min-h-0 flex-1 overflow-y-auto p-2">
       {#if collectionStoreState.loading}
         <div class="p-3 text-sm text-neutral-500 dark:text-neutral-400">Loading collections...</div>
       {/if}
@@ -1140,7 +1166,9 @@
             expanded={isExpanded(collection.name)}
             searchQuery={normalizedQuery}
             {isSearching}
-            {selectedRequestId}
+            activeRequest={activeRequestLocation?.collectionName === collection.name
+              ? activeRequestLocation
+              : null}
             visibleFolders={getVisibleFolders(collection.folders || [], normalizedQuery)}
             visibleRequests={getVisibleRequests(collection, normalizedQuery)}
             {expandedFolders}

@@ -484,6 +484,15 @@ export function renameTabsByRequestId(requestId: string, label: string) {
   storeTabsInLocalStorage();
 }
 
+/** Keep saved tabs bound to their collection after a successful rename. */
+function renameTabsByCollection(currentName: string, newName: string) {
+  const affectedTabs = tabStoreState.tabs.filter((tab) => tab.collectionName === currentName);
+  if (affectedTabs.length === 0) return;
+
+  for (const tab of affectedTabs) tab.collectionName = newName;
+  storeTabsInLocalStorage();
+}
+
 /** Remove all tabs belonging to a specific collection */
 export function removeTabsByCollection(collectionName: string) {
   const activeTab = tabStoreState.tabs[tabStoreState.activeTabIndex];
@@ -775,6 +784,7 @@ export const tabStore = {
   saveTab,
   updateTabResponse,
   renameTabsByRequestId,
+  renameTabsByCollection,
   removeTabsByCollection,
   removeTabsByRequests,
   storeTabsInLocalStorage,
