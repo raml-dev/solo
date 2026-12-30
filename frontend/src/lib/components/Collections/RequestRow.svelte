@@ -7,6 +7,7 @@
   import ContextMenu from "$src/lib/components/common/ContextMenu.svelte";
   import ContextMenuItem from "$src/lib/components/common/ContextMenuItem.svelte";
   import {
+    ACTIVE_REQUEST_MARKER_CLASS,
     collectionTreeUI,
     collectionTreeUIState
   } from "$src/lib/features/collections/collectionTreeUI.svelte";
@@ -384,7 +385,9 @@
   {/if}
 
   <div
-    class={`group flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 select-none [-webkit-user-drag:element] hover:bg-neutral-100 dark:hover:bg-neutral-700/60 ${selected ? "bg-neutral-200/70 dark:bg-neutral-700/90" : ""} ${isDragSource() ? "opacity-50" : ""}`}
+    class={`group relative flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 select-none [-webkit-user-drag:element] hover:bg-neutral-100 dark:hover:bg-neutral-700/60 ${selected ? `${ACTIVE_REQUEST_MARKER_CLASS} bg-neutral-200/70 dark:bg-neutral-700/90` : ""} ${isDragSource() ? "opacity-50" : ""}`}
+    data-active-request-row={selected ? "" : undefined}
+    aria-current={selected ? "true" : undefined}
     draggable={canDrag()}
     onclick={handleRequestActivate}
     onkeypress={(event) => event.key === "Enter" && !isEditing && openRequest()}

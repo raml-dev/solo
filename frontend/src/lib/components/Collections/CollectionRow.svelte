@@ -9,8 +9,10 @@
   import ContextMenu from "$src/lib/components/common/ContextMenu.svelte";
   import ContextMenuItem from "$src/lib/components/common/ContextMenuItem.svelte";
   import {
+    ACTIVE_REQUEST_MARKER_CLASS,
     collectionTreeUI,
-    collectionTreeUIState
+    collectionTreeUIState,
+    type ActiveRequestLocation
   } from "$src/lib/features/collections/collectionTreeUI.svelte";
   import { collectionStore } from "$src/lib/stores/collectionStore.svelte";
   import { COLLECTION_OUTLINE_BUTTON_CLASSES } from "$src/lib/utils/constants";
@@ -29,7 +31,7 @@
     expanded: boolean;
     searchQuery: string;
     isSearching: boolean;
-    selectedRequestId: string | null;
+    activeRequest: ActiveRequestLocation | null;
     visibleFolders: collection.Folder[];
     visibleRequests: collection.Request[];
     expandedFolders: SvelteSet<string>;
@@ -57,7 +59,7 @@
     expanded,
     searchQuery,
     isSearching,
-    selectedRequestId,
+    activeRequest,
     visibleFolders,
     visibleRequests,
     expandedFolders,
@@ -266,7 +268,8 @@
   class="rounded-lg border border-neutral-200 bg-neutral-50 dark:border-neutral-700 dark:bg-neutral-800/40"
 >
   <div
-    class={`relative flex items-center px-2 py-2 ${isRootRequestDropTarget() ? "bg-primary-50/60 dark:bg-primary-900/10" : ""}`}
+    class={`relative flex items-center px-2 py-2 ${activeRequest ? ACTIVE_REQUEST_MARKER_CLASS : ""} ${isRootRequestDropTarget() ? "bg-primary-50/60 dark:bg-primary-900/10" : ""}`}
+    data-active-request-row={activeRequest ? "" : undefined}
     onclick={handleHeaderClick}
     onkeypress={(event) => {
       if (event.key === "Enter") {
@@ -319,6 +322,9 @@
         {/if}
         <span class="truncate text-sm font-medium text-neutral-800 dark:text-neutral-100">
           {currentCollection.name}
+          {#if activeRequest}
+            <span class="sr-only">(contains active request)</span>
+          {/if}
         </span>
       </div>
     </div>
@@ -389,7 +395,7 @@
             collectionName={currentCollection.name}
             {searchQuery}
             {isSearching}
-            {selectedRequestId}
+            {activeRequest}
             {expandedFolders}
             {onAddRequestToFolder}
             {onCreateFolder}
@@ -403,7 +409,8 @@
           <RequestRow
             {request}
             collectionName={currentCollection.name}
-            selected={selectedRequestId === request.id}
+            selected={activeRequest?.folderIds.length === 0 &&
+              activeRequest.requestId === request.id}
             {isSearching}
             {onDeleteRequest}
             {onRequestSelect}

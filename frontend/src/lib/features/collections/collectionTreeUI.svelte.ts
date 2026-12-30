@@ -3,7 +3,52 @@
  * SPDX-License-Identifier: AGPL-3.0-only
  */
 
-import { collection } from "$wails/go/models";
+import type { collection } from "$wails/go/models";
+
+export interface ActiveRequestLocation {
+  collectionName: string;
+  requestId: string;
+  folderIds: readonly string[];
+}
+
+export const ACTIVE_REQUEST_MARKER_CLASS =
+  "before:pointer-events-none before:absolute before:inset-y-1.5 before:start-0.5 before:w-0.5 before:rounded-full before:bg-primary-600 dark:before:bg-primary-400";
+
+function findRequestFolderPath(
+  container: collection.Collection | collection.Folder,
+  requestId: string
+): string[] | null {
+  if (container.requests?.some((request) => request.id === requestId)) return [];
+
+  for (const folder of container.folders ?? []) {
+    const path = findRequestFolderPath(folder, requestId);
+    if (path !== null) return [folder.id, ...path];
+  }
+  return null;
+}
+
+export function resolveActiveRequestLocation(
+  collections: readonly collection.Collection[],
+  tab: { collectionName: string | null; requestId: string | null } | null
+): ActiveRequestLocation | null {
+  if (!tab?.collectionName || !tab.requestId) return null;
+
+  const { collectionName, requestId } = tab;
+  const owner = collections.find((candidate) => candidate.name === collectionName);
+  if (!owner) return null;
+
+  const folderIds = findRequestFolderPath(owner, requestId);
+  return folderIds === null ? null : { collectionName, requestId, folderIds };
+}
+
+export function scrollToActiveRequestInTree(tree: HTMLElement) {
+  // Marked rows are rendered from collection to request. If the branch is closed
+  // or filtered, the last rendered marker is the nearest visible ancestor.
+  const activeRows = tree.querySelectorAll("[data-active-request-row]");
+  if (activeRows.length === 0) return;
+
+  activeRows.item(activeRows.length - 1).scrollIntoView({ block: "nearest", inline: "nearest" });
+}
 
 export type RequestDropMode = "request" | "container" | null;
 

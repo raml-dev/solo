@@ -9,8 +9,10 @@
   import ContextMenu from "$src/lib/components/common/ContextMenu.svelte";
   import ContextMenuItem from "$src/lib/components/common/ContextMenuItem.svelte";
   import {
+    ACTIVE_REQUEST_MARKER_CLASS,
     collectionTreeUI,
-    collectionTreeUIState
+    collectionTreeUIState,
+    type ActiveRequestLocation
   } from "$src/lib/features/collections/collectionTreeUI.svelte";
   import { collectionStore } from "$src/lib/stores/collectionStore.svelte";
   import { COLLECTION_OUTLINE_BUTTON_CLASSES } from "$src/lib/utils/constants";
@@ -31,7 +33,7 @@
     collectionName: string;
     searchQuery: string;
     isSearching: boolean;
-    selectedRequestId: string | null;
+    activeRequest: ActiveRequestLocation | null;
     expandedFolders: SvelteSet<string>;
     onAddRequestToFolder: (collectionName: string, folderId: string) => void;
     onCreateFolder: (collectionName: string, parentFolderId: string | null) => void;
@@ -46,7 +48,7 @@
     collectionName,
     searchQuery,
     isSearching,
-    selectedRequestId,
+    activeRequest,
     expandedFolders,
     onAddRequestToFolder,
     onCreateFolder,
@@ -60,6 +62,7 @@
   let isEditing = $state(false);
   let editingName = $state("");
   let requestDragState = $derived(collectionTreeUIState.requestDrag);
+  let containsActiveRequest = $derived(activeRequest?.folderIds.includes(folder.id) ?? false);
   let folderRenameState = $derived(collectionTreeUIState.folderRename);
   let anyContextMenuOpen = $derived(
     collectionTreeUIState.collectionContextMenu.open ||
@@ -330,7 +333,8 @@
   {/if}
 
   <div
-    class={`group flex items-center gap-2 rounded px-2 py-1.5 hover:bg-neutral-100 dark:hover:bg-neutral-700/60 ${isFolderRequestDropTarget() ? "bg-primary-50/60 ring-1 ring-primary-400/60 ring-inset dark:bg-primary-900/10 dark:ring-primary-700/70" : ""}`}
+    class={`group relative flex items-center gap-2 rounded px-2 py-1.5 hover:bg-neutral-100 dark:hover:bg-neutral-700/60 ${containsActiveRequest ? ACTIVE_REQUEST_MARKER_CLASS : ""} ${isFolderRequestDropTarget() ? "bg-primary-50/60 ring-1 ring-primary-400/60 ring-inset dark:bg-primary-900/10 dark:ring-primary-700/70" : ""}`}
+    data-active-request-row={containsActiveRequest ? "" : undefined}
     onclick={handleFolderActivate}
     onkeypress={(event) => event.key === "Enter" && toggleFolder(event)}
     oncontextmenu={(event) => void handleContextMenu(event)}
@@ -395,6 +399,9 @@
         onkeydown={(event) => event.key === "Enter" && startRename(event)}
       >
         {folder.name}
+        {#if containsActiveRequest}
+          <span class="sr-only">(contains active request)</span>
+        {/if}
       </span>
     {/if}
 
@@ -442,7 +449,7 @@
           {collectionName}
           {searchQuery}
           {isSearching}
-          {selectedRequestId}
+          {activeRequest}
           {expandedFolders}
           {onAddRequestToFolder}
           {onCreateFolder}
@@ -458,7 +465,8 @@
           {request}
           {collectionName}
           parentFolderId={folder.id}
-          selected={selectedRequestId === request.id}
+          selected={activeRequest?.folderIds.at(-1) === folder.id &&
+            activeRequest?.requestId === request.id}
           {isSearching}
           dragEnabled
           {onDeleteRequest}
